@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timedelta
 
 import httpx
+from brevo_unified import auth_app, enabled, register
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -23,7 +24,9 @@ BREVO_BASE = "https://api.brevo.com/v3"
 
 # ── MCP Server ───────────────────────────────────────────────────────────────
 mcp = FastMCP(
-    "Brevo",
+    "NovaiaWeb Brevo",
+    json_response=True,
+    stateless_http=True,
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=False,
     ),
@@ -68,6 +71,9 @@ async def send_email(
         bcc: Adresses BCC séparées par des virgules.
         tags: Tags pour le suivi.
     """
+    if not enabled("MCP_BREVO_LEGACY_WRITES"):
+        return {"error": "Écriture héritée désactivée. Utilisez les brouillons validés du connecteur unifié."}
+
     if not BREVO_API_KEY:
         return {"error": "BREVO_API_KEY non configurée."}
 
@@ -105,10 +111,10 @@ async def send_email(
 
     if resp.status_code == 201:
         data = resp.json()
-        logger.info(f"Email envoyé à {to_email} — messageId: {data.get('messageId')}")
+        logger.info("Email accepté par Brevo")
         return {"success": True, "messageId": data.get("messageId"), "to": to_email, "subject": subject}
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: send_batch_emails ─────────────────────────────────────────────────
@@ -133,6 +139,9 @@ async def send_batch_emails(
         sender_name: Nom expéditeur.
         tags: Tags pour le suivi.
     """
+    if not enabled("MCP_BREVO_LEGACY_WRITES"):
+        return {"error": "Écriture héritée désactivée. Utilisez les brouillons validés du connecteur unifié."}
+
     if not BREVO_API_KEY:
         return {"error": "BREVO_API_KEY non configurée."}
 
@@ -166,7 +175,7 @@ async def send_batch_emails(
         logger.info(f"Batch envoyé à {len(to_list)} destinataires")
         return {"success": True, "messageId": data.get("messageId"), "recipients_count": len(to_list)}
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: list_contacts ─────────────────────────────────────────────────────
@@ -209,7 +218,7 @@ async def list_contacts(
             ],
         }
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: get_contact ────────────────────────────────────────────────────────
@@ -239,7 +248,7 @@ async def get_contact(identifier: str) -> dict:
     if resp.status_code == 404:
         return {"error": "Contact non trouvé."}
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: create_contact ────────────────────────────────────────────────────
@@ -266,6 +275,9 @@ async def create_contact(
         update_enabled: Si True, met à jour le contact s'il existe déjà.
         attributes: Attributs supplémentaires (dict clé/valeur, clés en MAJUSCULES).
     """
+    if not enabled("MCP_BREVO_LEGACY_WRITES"):
+        return {"error": "Écriture héritée désactivée. Utilisez les brouillons validés du connecteur unifié."}
+
     if not BREVO_API_KEY:
         return {"error": "BREVO_API_KEY non configurée."}
 
@@ -300,7 +312,7 @@ async def create_contact(
         logger.info(f"Contact {'créé' if resp.status_code == 201 else 'mis à jour'}: {email}")
         return result
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: delete_contact ────────────────────────────────────────────────────
@@ -311,6 +323,9 @@ async def delete_contact(identifier: str) -> dict:
     Args:
         identifier: Email ou ID numérique du contact.
     """
+    if not enabled("MCP_BREVO_LEGACY_WRITES"):
+        return {"error": "Écriture héritée désactivée. Utilisez les brouillons validés du connecteur unifié."}
+
     if not BREVO_API_KEY:
         return {"error": "BREVO_API_KEY non configurée."}
 
@@ -324,7 +339,7 @@ async def delete_contact(identifier: str) -> dict:
     if resp.status_code == 404:
         return {"error": "Contact non trouvé."}
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: list_contact_lists ────────────────────────────────────────────────
@@ -359,7 +374,7 @@ async def list_contact_lists(limit: int = 50, offset: int = 0) -> dict:
             ],
         }
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: get_email_stats ───────────────────────────────────────────────────
@@ -401,7 +416,7 @@ async def get_email_stats(
     if resp.status_code == 200:
         return resp.json()
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: get_email_events ──────────────────────────────────────────────────
@@ -445,7 +460,7 @@ async def get_email_events(
     if resp.status_code == 200:
         return resp.json()
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: get_transac_emails ────────────────────────────────────────────────
@@ -492,7 +507,7 @@ async def get_transac_emails(
             ],
         }
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
 
 # ── Tool: get_account_info ──────────────────────────────────────────────────
@@ -516,15 +531,23 @@ async def get_account_info() -> dict:
             "credits": data.get("relay", {}).get("data", {}),
         }
 
-    return {"error": f"Brevo API {resp.status_code}", "detail": resp.text}
+    return {"error": f"Brevo API {resp.status_code}"}
 
+
+register(mcp)
 
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("PORT", 8000))
-    logger.info(f"Starting MCP Brevo server on port {port} (SSE transport)")
+    logger.info("Starting MCP Brevo server")
 
-    app = mcp.sse_app()
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    transport = os.environ.get("MCP_BREVO_TRANSPORT", "http").strip().lower()
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    elif transport in {"http", "sse"}:
+        app = mcp.sse_app() if transport == "sse" else mcp.streamable_http_app()
+        uvicorn.run(auth_app(app), host="0.0.0.0", port=port)
+    else:
+        raise SystemExit("Transport invalide : http, sse ou stdio.")

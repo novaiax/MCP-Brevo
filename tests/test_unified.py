@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -20,8 +21,7 @@ class Unified(unittest.IsolatedAsyncioTestCase):
         cfg = {"MCP_BREVO_APPROVAL_SECRET": "approval-test-only-" * 3,
                "MCP_BREVO_BEARER_TOKEN": "gateway-test-only-" * 3,
                "MCP_BREVO_STATE": str(Path(self.temp.name) / "actions.db"),
-               "DEFAULT_SENDER_EMAIL": "owner@example.test",
-               "BREVO_TRACKED_RECIPIENTS": "test@example.test"}
+               "DEFAULT_SENDER_EMAIL": "owner@example.test"}
         self.settings = patch.dict(os.environ, cfg, clear=True)
         self.settings.start()
         self.addCleanup(self.settings.stop)
@@ -72,32 +72,47 @@ class Unified(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "même fil"):
             await self.draft(same_thread_required=True)
 
-    async def test_send_requires_approval_and_tracking(self):
-        d = await self.draft(reference_suivi="owned-test-route")
+    async def test_send_requires_approval(self):
+        d = await self.draft()
         with patch.object(u, "request", new_callable=AsyncMock) as call:
             with self.assertRaisesRegex(ValueError, "Accord"):
                 await tool("send_prepared")(d["preparation_id"], False)
-            with self.assertRaisesRegex(ValueError, "Suivi"):
-                await tool("send_prepared")(d["preparation_id"], True)
         call.assert_not_awaited()
 
-    async def test_no_contact_permission_no_send(self):
-        os.environ["BREVO_OPEN_TRACKING_VERIFIED"] = "true"
+    async def test_approved_send_without_tracking_configuration_or_reference(self):
         d = await self.draft()
-        with patch.object(u, "request", new_callable=AsyncMock) as call:
-            with self.assertRaisesRegex(ValueError, "autorisation destinataire"):
-                await tool("send_prepared")(d["preparation_id"], True)
-        call.assert_not_awaited()
+        sender = {"senders": [{"email": "owner@example.test", "active": True}]}
+        with patch.object(u, "request", new=AsyncMock(side_effect=[sender, {"messageId": "<test>"}])) as call:
+            result = await tool("send_prepared")(d["preparation_id"], True)
+        self.assertTrue(result["accepted_by_brevo"])
+        self.assertIsNone(result["opening_recorded"])
+        self.assertEqual(call.await_args.args, ("POST", "/smtp/email"))
+        self.assertEqual(call.await_args.kwargs["payload"]["to"], [{"email": "test@example.test"}])
 
-    async def test_server_allowlist_and_html_escape(self):
-        os.environ["BREVO_OPEN_TRACKING_VERIFIED"] = "true"
-        draft = await tool("preview_tracked_email")("other@example.test", "Test", "<p>text</p>",
-                                                  reference_suivi="someone-said-yes")
+    async def test_preview_escapes_text(self):
+        draft = await tool("preview_tracked_email")("other@example.test", "Test", "<p>text</p>")
         self.assertIn("&lt;p&gt;", draft["draft"]["htmlContent"])
-        with patch.object(u, "request", new_callable=AsyncMock) as call:
-            with self.assertRaisesRegex(ValueError, "autorisation destinataire"):
-                await tool("send_prepared")(draft["preparation_id"], True)
-        call.assert_not_awaited()
+
+    async def test_pixel_consent_honors_explicit_choice(self):
+        explicit = await self.draft(pixel_tracking_consent=True)
+        self.assertIs(explicit["draft"]["to"][0]["contactPixelTrackingConsent"], True)
+        os.environ["BREVO_PIXEL_TRACKING_CONSENT_CONFIRMED"] = "true"
+        declined = await self.draft(pixel_tracking_consent=False)
+        self.assertIs(declined["draft"]["to"][0]["contactPixelTrackingConsent"], False)
+        self.assertEqual(u.verify(declined["preparation_id"])["body"], declined["draft"])
+
+    async def test_capabilities_and_preview_distinguish_sending_from_open_detection(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured), patch.dict(
+                os.environ, BREVO_PIXEL_TRACKING_CONSENT_CONFIRMED=str(configured).lower()
+            ):
+                for response in (await tool("brevo_capabilities")(), await self.draft()):
+                    self.assertIs(response["tracked_sending_enabled"], True)
+                    self.assertIs(response["recipient_restriction"], False)
+                    self.assertIs(response["pixel_tracking_consent_confirmed"], configured)
+                    self.assertIs(response["opening_detection_guaranteed"], False)
+                    self.assertNotIn("tracking_verified", response)
+                    self.assertNotIn("recipient_tracking_configured", response)
 
     async def test_signature_and_expiry(self):
         d = await self.draft()
@@ -111,9 +126,8 @@ class Unified(unittest.IsolatedAsyncioTestCase):
             u.verify(old)
 
     async def test_mock_acceptance_then_dedup(self):
-        os.environ["BREVO_OPEN_TRACKING_VERIFIED"] = "true"
-        d = await self.draft(reference_suivi="owned-test-route", pixel_tracking_consent=True,
-                             links=[{"url": "https://example.test", "label": "Lien"}])
+        os.environ["BREVO_PIXEL_TRACKING_CONSENT_CONFIRMED"] = "true"
+        d = await self.draft(links=[{"url": "https://example.test", "label": "Lien"}])
         sender = {"senders": [{"email": "owner@example.test", "active": True}]}
         connections = []
         real_connect = sqlite3.connect
@@ -141,8 +155,7 @@ class Unified(unittest.IsolatedAsyncioTestCase):
                 connection.execute("SELECT 1")
 
     async def test_inactive_sender_and_scoped_events(self):
-        os.environ["BREVO_OPEN_TRACKING_VERIFIED"] = "true"
-        d = await self.draft(reference_suivi="owned-test-route")
+        d = await self.draft()
         sample = {"events": [{"messageId": "<wanted>", "event": "delivered"},
                              {"messageId": "<other>", "event": "opened"}]}
         with patch.object(u, "request", new=AsyncMock(side_effect=[{"senders": []}, sample])) as call:
@@ -180,12 +193,18 @@ class Unified(unittest.IsolatedAsyncioTestCase):
                 names = {t["name"] for t in allowed.json()["result"]["tools"]}
                 self.assertTrue({"send_email", "send_prepared", "preview_tracked_email",
                                  "email_event_report", "brevo_capabilities"} <= names)
+                os.environ["BREVO_PIXEL_TRACKING_CONSENT_CONFIRMED"] = "true"
                 reply = await c.post("/mcp", headers={**headers, "Authorization":
                     "Bearer " + os.environ["MCP_BREVO_BEARER_TOKEN"]},
-                    json={"jsonrpc":"2.0","id":2,"method":"tools/call",
-                          "params":{"name":"brevo_capabilities","arguments":{}}})
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                        "name": "preview_tracked_email",
+                        "arguments": {"to": "test@example.test", "subject": "Test", "text": "No live send"},
+                    }})
                 self.assertEqual(reply.status_code, 200, reply.text)
-                self.assertFalse(reply.json()["result"].get("isError", False))
+                result = reply.json()["result"]
+                self.assertFalse(result.get("isError", False), result)
+                recipient = json.loads(result["content"][0]["text"])["draft"]["to"][0]
+                self.assertIs(recipient["contactPixelTrackingConsent"], True)
                 invalid_consent = await c.post("/mcp", headers={**headers, "Authorization":
                     "Bearer " + os.environ["MCP_BREVO_BEARER_TOKEN"]}, json={
                         "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {

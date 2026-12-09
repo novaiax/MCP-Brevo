@@ -176,10 +176,6 @@ def scrub(value):
         return [scrub(x) for x in value]
     return value
 
-def tracked_recipient_allowed(recipient):
-    allowed = {x.strip().casefold() for x in os.environ.get("BREVO_TRACKED_RECIPIENTS", "").split(",") if x.strip()}
-    return recipient.casefold() in allowed
-
 def required_email(email):
     email = email.strip()
     if len(email) > 254 or not EMAIL.fullmatch(email):
@@ -239,19 +235,24 @@ def register(mcp):
     async def brevo_capabilities() -> dict:
         """Liste les opérations de ce serveur. Aucun appel réseau, aucune donnée Brevo."""
         return {"operations": {name: method for name, (method, _) in CATALOG.items()},
-                "tracking_verified": enabled("BREVO_OPEN_TRACKING_VERIFIED"),
+                "tracked_sending_enabled": True,
+                "recipient_restriction": False,
+                "pixel_tracking_consent_confirmed": enabled("BREVO_PIXEL_TRACKING_CONSENT_CONFIRMED"),
+                "opening_detection_guaranteed": False,
                 "supports_same_thread": False}
 
     @mcp.tool(annotations=PREP)
     async def preview_tracked_email(to: str, subject: str, text: str, sender_email: str = "",
                                     reference_suivi: str = "", same_thread_required: bool = False,
                                     links: list[dict] | None = None,
-                                    pixel_tracking_consent: StrictBool = False) -> dict:
+                                    pixel_tracking_consent: StrictBool | None = None) -> dict:
         """Prépare un envoi unique et jusqu’à cinq liens HTTPS ({url, label}).
 
         Montrez le brouillon exact et obtenez l’accord avant d’appeler send_prepared.
-        Utilisez pixel_tracking_consent=true uniquement si le destinataire a donné son accord
-        explicite au suivi par pixel. Ne déduisez jamais ce consentement.
+        Le consentement au suivi confirmé par le propriétaire dans la configuration est
+        appliqué automatiquement : ne pas le redemander pour chaque destinataire.
+        Le paramètre optionnel remplace le consentement au suivi nominatif pour ce message.
+        Aucun test préalable de suivi ni liste de destinataires n'est requis pour l'envoi.
         """
         to = required_email(to)
         sender_email = required_email(sender_email or os.environ.get("DEFAULT_SENDER_EMAIL", ""))
@@ -263,13 +264,17 @@ def register(mcp):
             raise ValueError("Brevo ne garantit pas une réponse dans le même fil via cet envoi. Brouillon non armé.")
         text_content, html_content = render_email_contents(text, links)
         recipient = {"email": to}
-        if pixel_tracking_consent is True:
-            recipient["contactPixelTrackingConsent"] = True
+        consent = (enabled("BREVO_PIXEL_TRACKING_CONSENT_CONFIRMED") if pixel_tracking_consent is None
+                   else pixel_tracking_consent)
+        if consent is True or pixel_tracking_consent is False:
+            recipient["contactPixelTrackingConsent"] = consent
         payload = {"sender": {"email": sender_email, "name": os.environ.get("DEFAULT_SENDER_NAME", "NovaiaWeb")},
                    "to": [recipient], "subject": subject, "textContent": text_content, "htmlContent": html_content}
         draft = {"kind": "tracked_email", "body": payload, "reference_suivi": reference_suivi.strip()[:300]}
-        return {"draft": payload, "new_message": True, "tracking_verified": enabled("BREVO_OPEN_TRACKING_VERIFIED"),
-                "recipient_tracking_configured": tracked_recipient_allowed(to),
+        return {"draft": payload, "new_message": True, "tracked_sending_enabled": True,
+                "recipient_restriction": False,
+                "pixel_tracking_consent_confirmed": consent,
+                "opening_detection_guaranteed": False,
                 "preparation_id": issue(draft), "expires_in_seconds": 900, "sent": False}
 
     @mcp.tool(annotations=READ)
@@ -314,9 +319,6 @@ def register(mcp):
             raise ValueError("Accord explicite requis.")
         draft = verify(preparation_id)
         if draft["kind"] == "tracked_email":
-            if (not enabled("BREVO_OPEN_TRACKING_VERIFIED") or not draft["reference_suivi"]
-                    or not tracked_recipient_allowed(draft["body"]["to"][0]["email"])):
-                raise ValueError("Suivi d’ouverture non vérifié ou autorisation destinataire non documentée. Aucun envoi.")
             senders = (await request("GET", "/senders")).get("senders", [])
             address = draft["body"]["sender"]["email"].casefold()
             if not any(x.get("active") is True and str(x.get("email", "")).casefold() == address for x in senders):

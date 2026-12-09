@@ -30,7 +30,32 @@ Le code reste compatible avec Railway. Conserver le projet Railway existant seul
 4. Appeler `brevo_capabilities`, puis `get_account_info` ou `brevo_read` avec `senders.list`, d’abord en lecture seule. La visibilité des outils dans Dot doit être vérifiée après la connexion.
 5. Avant tout envoi suivi, confirmer sur une boîte de test contrôlée que ce canal produit effectivement les événements attendus. Configurer `BREVO_OPEN_TRACKING_VERIFIED` et `BREVO_TRACKED_RECIPIENTS` seulement après vérification. Le code ne change ni les préférences Brevo ni l’état de consentement du destinataire.
 
-## Provenance
+## Infrastructure Novaia
+
+Le Dockerfile lance `origin.py` sur le port 8000, sous UID 10001. La connexion
+publique est `https://brevo-mcp.novaia.org/mcp`, avec OAuth Cloudflare Access et
+le propriétaire `business.nayn@gmail.com`. L'origine vérifie la signature RS256,
+l'émetteur, l'audience, l'expiration et l'identité de chaque assertion Access.
+Le contrôle Bearer de `server.py` reste destiné aux autres installations privées.
+La route `/health` ne renvoie aucune donnée Brevo. SQLite doit être monté sous `/data`.
+
+La recette utilise une identité technique Access temporaire. Supprimer sa politique
+et son jeton, vider `MCP_VERIFICATION_CLIENT_ID`, puis redéployer avant livraison.
+Les variables fournisseur et les secrets d'approbation restent des variables runtime.
+
+`preview_tracked_email` accepte `links=[{"url":"https://novaiaweb.com", "label":"Visiter le site"}]`
+pour créer de vrais liens HTML. `pixel_tracking_consent=true` transmet le consentement
+au pixel à Brevo uniquement après accord explicite du destinataire. Ce paramètre
+ne constitue pas une preuve de consentement. Les liens, le corps et cette valeur
+font partie du brouillon signé à approuver. Aucun envoi réel n'est inclus dans les tests.
+
+Guides consultés pour ce déploiement :
+
+- [Cloudflare Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) : validation des assertions signées à l'origine.
+- [Stockage persistant Coolify](https://coolify.io/docs/applications/configuration/persistent-storage) : volume séparé du conteneur et vérification des droits SQLite.
+- [Suivi des liens Brevo](https://help.brevo.com/hc/en-us/articles/209421325-Why-is-the-URL-of-my-links-different-from-what-I-have-chosen) : véritables ancres HTML pour permettre la réécriture des liens.
+
+## Sources amont
 
 - Base propriétaire : [novaiax/MCP-Brevo](https://github.com/novaiax/MCP-Brevo).
 - Périmètre complémentaire : [samihalawa/brevo-mcp](https://github.com/samihalawa/brevo-mcp), déclaré MIT, utilisé comme inventaire de fonctions.

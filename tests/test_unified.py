@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -33,7 +34,39 @@ class Unified(unittest.IsolatedAsyncioTestCase):
             d = await self.draft()
         self.assertFalse(d["sent"])
         self.assertTrue(d["new_message"])
+        self.assertEqual(d["draft"]["to"], [{"email": "test@example.test"}])
+        self.assertEqual(d["draft"]["textContent"], "No live send")
         call.assert_not_awaited()
+
+    async def test_preview_renders_links_and_signs_the_exact_payload(self):
+        url = "https://example.test/?a=1&b=2"
+        label = "Voir <offre> & tarifs"
+        d = await self.draft(links=[{"url": url, "label": label}])
+        self.assertEqual(d["draft"]["textContent"], f"No live send\n\n{label} : {url}")
+        self.assertEqual(
+            d["draft"]["htmlContent"],
+            '<html><body>No live send<br><br><a href="https://example.test/?a=1&amp;b=2">'
+            "Voir &lt;offre&gt; &amp; tarifs</a></body></html>",
+        )
+        self.assertEqual(u.verify(d["preparation_id"])["body"], d["draft"])
+
+    async def test_preview_rejects_invalid_links(self):
+        for url in ("http://example.test", "//example.test", "https:///path", "https://user@example.test",
+                    "https://user:pass@example.test", "https://example.test\n", "https://example.test/a b",
+                    "https://example.test\\path", "https://example.test:invalid"):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "lien HTTPS invalide"):
+                await self.draft(links=[{"url": url, "label": "Lien"}])
+        for label in ("", "Deux\nlignes", "x" * 161):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "Libellé"):
+                await self.draft(links=[{"url": "https://example.test", "label": label}])
+        with self.assertRaisesRegex(ValueError, "Cinq liens"):
+            await self.draft(links=[{"url": "https://example.test", "label": "Lien"}] * 6)
+
+    async def test_preview_rejects_drafts_too_large_to_verify(self):
+        url = "https://example.test/?q=" + "&" * 2000
+        with self.assertRaisesRegex(ValueError, "Brouillon trop volumineux"):
+            await tool("preview_tracked_email")("test@example.test", "Test", "🔗" * 12000,
+                                               links=[{"url": url, "label": "Lien"}] * 5)
 
     async def test_same_thread_fail_closed(self):
         with self.assertRaisesRegex(ValueError, "même fil"):
@@ -79,17 +112,33 @@ class Unified(unittest.IsolatedAsyncioTestCase):
 
     async def test_mock_acceptance_then_dedup(self):
         os.environ["BREVO_OPEN_TRACKING_VERIFIED"] = "true"
-        d = await self.draft(reference_suivi="owned-test-route")
+        d = await self.draft(reference_suivi="owned-test-route", pixel_tracking_consent=True,
+                             links=[{"url": "https://example.test", "label": "Lien"}])
         sender = {"senders": [{"email": "owner@example.test", "active": True}]}
-        with patch.object(u, "request", new=AsyncMock(side_effect=[sender, {"messageId": "<test>"}, sender])) as call:
+        connections = []
+        real_connect = sqlite3.connect
+
+        def record_connection(path):
+            connection = real_connect(path)
+            connections.append(connection)
+            return connection
+
+        with (patch.object(u.sqlite3, "connect", side_effect=record_connection),
+              patch.object(u, "request", new=AsyncMock(side_effect=[sender, {"messageId": "<test>"}, sender])) as call):
             result = await tool("send_prepared")(d["preparation_id"], True)
             self.assertTrue(result["accepted_by_brevo"])
             self.assertIsNone(result["delivered"])
             self.assertEqual(call.await_args_list[1].args, ("POST", "/smtp/email"))
-            self.assertEqual(call.await_args_list[1].kwargs["payload"]["to"], [{"email": "test@example.test"}])
+            sent = call.await_args_list[1].kwargs["payload"]
+            self.assertEqual(sent["to"], [{"email": "test@example.test", "contactPixelTrackingConsent": True}])
+            self.assertEqual({key: value for key, value in sent.items() if key != "headers"}, d["draft"])
             with self.assertRaisesRegex(ValueError, "déjà tentée"):
                 await tool("send_prepared")(d["preparation_id"], True)
         self.assertEqual(call.await_count, 3)
+        self.assertEqual(len(connections), 2)
+        for connection in connections:
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+                connection.execute("SELECT 1")
 
     async def test_inactive_sender_and_scoped_events(self):
         os.environ["BREVO_OPEN_TRACKING_VERIFIED"] = "true"
@@ -137,3 +186,14 @@ class Unified(unittest.IsolatedAsyncioTestCase):
                           "params":{"name":"brevo_capabilities","arguments":{}}})
                 self.assertEqual(reply.status_code, 200, reply.text)
                 self.assertFalse(reply.json()["result"].get("isError", False))
+                invalid_consent = await c.post("/mcp", headers={**headers, "Authorization":
+                    "Bearer " + os.environ["MCP_BREVO_BEARER_TOKEN"]}, json={
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                            "name": "preview_tracked_email", "arguments": {
+                                "to": "test@example.test", "subject": "Test", "text": "No live send",
+                                "pixel_tracking_consent": "true",
+                            },
+                        },
+                    })
+                self.assertEqual(invalid_consent.status_code, 200, invalid_consent.text)
+                self.assertTrue(invalid_consent.json()["result"]["isError"])

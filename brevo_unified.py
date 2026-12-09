@@ -7,17 +7,20 @@ import secrets
 import sqlite3
 import time
 from base64 import urlsafe_b64encode, urlsafe_b64decode
+from contextlib import closing
 from hashlib import sha256
 from html import escape
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from mcp.types import ToolAnnotations
+from pydantic import StrictBool
 from starlette.responses import JSONResponse
 
 BASE = "https://api.brevo.com/v3"
 EMAIL = re.compile(r"^[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+$")
+MAX_PREPARATION_LENGTH = 160000
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
 PREP = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True)
@@ -111,11 +114,14 @@ def sign(obj):
 
 def issue(draft):
     stamped = {**draft, "expires": int(time.time()) + 900}
-    return b64(canonical(stamped)) + "." + b64(sign(stamped))
+    token = b64(canonical(stamped)) + "." + b64(sign(stamped))
+    if len(token) > MAX_PREPARATION_LENGTH:
+        raise ValueError("Brouillon trop volumineux.")
+    return token
 
 def verify(token):
     try:
-        if len(token) > 160000:
+        if len(token) > MAX_PREPARATION_LENGTH:
             raise ValueError
         data, signature = token.split(".", 1)
         obj = json.loads(unb64(data))
@@ -135,7 +141,7 @@ def claim(draft):
     path = Path(filename)
     if not path.is_absolute():
         raise ValueError("MCP_BREVO_STATE doit être un chemin absolu sur un volume persistant.")
-    with sqlite3.connect(path) as con:
+    with closing(sqlite3.connect(path)) as con, con:
         con.execute("CREATE TABLE IF NOT EXISTS actions (key TEXT PRIMARY KEY, created_at INTEGER NOT NULL)")
         cur = con.execute("INSERT OR IGNORE INTO actions VALUES (?, ?)", (key, int(time.time())))
         if cur.rowcount != 1:
@@ -180,6 +186,40 @@ def required_email(email):
         raise ValueError("Adresse email invalide.")
     return email
 
+def render_email_contents(text: str, links: list[dict] | None) -> tuple[str, str]:
+    if links is not None and len(links) > 5:
+        raise ValueError("Cinq liens maximum par message.")
+
+    text_links = []
+    html_links = []
+    for link in links or []:
+        url, label = link.get("url"), link.get("label")
+        if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(
+            char.isspace() or ord(char) < 32 or char in "\\\x7f" for char in url
+        ):
+            raise ValueError("Adresse du lien HTTPS invalide.")
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                    or parsed.port == 0):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Adresse du lien HTTPS invalide.") from None
+
+        if not isinstance(label, str) or not label.strip() or len(label) > 160 or any(
+            ord(char) < 32 or char in "\x7f\x85\u2028\u2029" for char in label
+        ):
+            raise ValueError("Libellé du lien invalide.")
+
+        text_links.append(f"{label} : {url}")
+        html_links.append(f'<a href="{escape(url)}">{escape(label)}</a>')
+
+    html = escape(text).replace("\n", "<br>")
+    if text_links:
+        text += "\n\n" + "\n".join(text_links)
+        html += "<br><br>" + "<br>".join(html_links)
+    return text, f"<html><body>{html}</body></html>"
+
 def auth_app(app):
     """Pure ASGI gateway: HTTP and SSE share the same auth boundary; no forwarded identity headers."""
     async def gateway(scope, receive, send):
@@ -204,8 +244,15 @@ def register(mcp):
 
     @mcp.tool(annotations=PREP)
     async def preview_tracked_email(to: str, subject: str, text: str, sender_email: str = "",
-                                    reference_suivi: str = "", same_thread_required: bool = False) -> dict:
-        """Prépare un envoi unique. Montrez le brouillon exact et obtenez l’accord avant d’appeler send_prepared."""
+                                    reference_suivi: str = "", same_thread_required: bool = False,
+                                    links: list[dict] | None = None,
+                                    pixel_tracking_consent: StrictBool = False) -> dict:
+        """Prépare un envoi unique et jusqu’à cinq liens HTTPS ({url, label}).
+
+        Montrez le brouillon exact et obtenez l’accord avant d’appeler send_prepared.
+        Utilisez pixel_tracking_consent=true uniquement si le destinataire a donné son accord
+        explicite au suivi par pixel. Ne déduisez jamais ce consentement.
+        """
         to = required_email(to)
         sender_email = required_email(sender_email or os.environ.get("DEFAULT_SENDER_EMAIL", ""))
         if not subject.strip() or len(subject) > 250 or any(c in subject for c in "\r\n"):
@@ -214,9 +261,12 @@ def register(mcp):
             raise ValueError("Corps du message absent ou trop long.")
         if same_thread_required:
             raise ValueError("Brevo ne garantit pas une réponse dans le même fil via cet envoi. Brouillon non armé.")
+        text_content, html_content = render_email_contents(text, links)
+        recipient = {"email": to}
+        if pixel_tracking_consent is True:
+            recipient["contactPixelTrackingConsent"] = True
         payload = {"sender": {"email": sender_email, "name": os.environ.get("DEFAULT_SENDER_NAME", "NovaiaWeb")},
-                   "to": [{"email": to}], "subject": subject, "textContent": text,
-                   "htmlContent": "<html><body>" + escape(text).replace("\n", "<br>") + "</body></html>"}
+                   "to": [recipient], "subject": subject, "textContent": text_content, "htmlContent": html_content}
         draft = {"kind": "tracked_email", "body": payload, "reference_suivi": reference_suivi.strip()[:300]}
         return {"draft": payload, "new_message": True, "tracking_verified": enabled("BREVO_OPEN_TRACKING_VERIFIED"),
                 "recipient_tracking_configured": tracked_recipient_allowed(to),

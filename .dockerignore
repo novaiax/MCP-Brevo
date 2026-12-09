@@ -1,0 +1,8 @@
+.git
+.agents
+.env
+__pycache__
+tests
+docs
+*.sqlite3
+*.db
